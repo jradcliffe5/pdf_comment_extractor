@@ -21,6 +21,14 @@ from typing import List, Optional, Tuple, Dict, Any, cast
 
 import fitz  # PyMuPDF
 
+# Embedded animations (Screen / RichMedia annotations) make MuPDF emit an
+# "cannot create appearance stream" error for every one of them; the warnings are
+# noise here and would otherwise bury real messages.
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+except AttributeError:  # pragma: no cover - very old PyMuPDF
+    pass
+
 
 @dataclass
 class LineInfo:
@@ -29,6 +37,7 @@ class LineInfo:
     bbox: Tuple[float, float, float, float]  # (x0, y0, x1, y1)
     text: str
     pdf_number: Optional[int] = None  # explicit line number printed in the PDF if detected
+    column: int = 0  # 0 = left column, 1 = right column, 2 = full-width
 
 
 @dataclass
@@ -61,88 +70,198 @@ def _page_get_text(page: fitz.Page, mode: str, **kwargs: Any) -> Any:
     raise ValueError(f"Unsupported text extraction mode: {mode}")
 
 
-def _flatten_lines(page: fitz.Page) -> List[LineInfo]:
-    """
-    Return a reading-order list of line boxes and text for a page.
-    Uses page.get_text('dict') to access blocks/lines with bounding boxes.
+@dataclass
+class PageIndex:
+    """Everything we need to locate an annotation on a page."""
+    lines: List[LineInfo]
+    marker_rects: List[Tuple[float, float, float, float]]  # margin line-number boxes
+    words: List[Tuple[Any, ...]]  # page.get_text("words") output
+    width: float
+    has_printed_numbers: bool = False
 
-    Attempts to detect explicit line numbers printed in the PDF so we can
-    propagate those instead of synthetic ordering when possible.
+
+def _column_of(bbox: Tuple[float, float, float, float], page_width: float) -> int:
+    """Classify a line box as left column (0), right column (1) or full width (2)."""
+    span = bbox[2] - bbox[0]
+    if page_width <= 0:
+        return 2
+    if span > 0.6 * page_width:
+        return 2
+    return 0 if (bbox[0] + bbox[2]) / 2.0 < page_width / 2.0 else 1
+
+
+def _collect_raw_lines(page: fitz.Page) -> Tuple[List[Tuple[Tuple[float, float, float, float], str]],
+                                                 List[Tuple[Tuple[float, float, float, float], int]]]:
+    """
+    Split a page's text lines into body lines and margin line-number candidates.
+
+    A candidate marker is a text line consisting solely of digits.  It is only
+    accepted as a printed line number if it sits outside the horizontal extent of
+    the body text (i.e. in the margin), which keeps stray in-column numbers such as
+    years or equation labels from being mistaken for line numbers.
     """
     raw = _page_get_text(page, "dict")
-    lines: List[LineInfo] = []
-    markers: List[Tuple[float, int]] = []  # (vertical center, line number)
-    # We'll remap explicit line-number-only blocks onto nearby text lines.
-    line_idx = 1
+    body: List[Tuple[Tuple[float, float, float, float], str]] = []
+    candidates: List[Tuple[Tuple[float, float, float, float], int]] = []
 
-    # Iterate blocks -> lines (skip images)
     for block in raw.get("blocks", []):
         if block.get("type") != 0:
             continue  # not text
-
         for line in block.get("lines", []):
-            # Concatenate span texts in a line
             txt = "".join(span.get("text", "") for span in line.get("spans", []))
-            bbox = tuple(line.get("bbox", [0, 0, 0, 0]))  # x0, y0, x1, y1
-            # Normalize whitespace
             txt_norm = " ".join(txt.split())
-
             if not txt_norm:
                 continue
+            bbox = cast(Tuple[float, float, float, float], tuple(line.get("bbox", [0, 0, 0, 0])))
+            if re.fullmatch(r"\d{1,4}", txt_norm):
+                candidates.append((bbox, int(txt_norm)))
+            else:
+                body.append((bbox, txt_norm))
 
-            detected_number: Optional[int] = None
-            # Check for a leading integer (common line-number format)
-            prefix_len = 0
-            while prefix_len < len(txt_norm) and txt_norm[prefix_len].isdigit():
-                prefix_len += 1
+    if not body:
+        return body, []
 
-            if prefix_len > 0 and (prefix_len == len(txt_norm) or txt_norm[prefix_len].isspace()):
-                try:
-                    detected_number = int(txt_norm[:prefix_len])
-                except ValueError:
-                    detected_number = None
+    body_x0 = min(b[0][0] for b in body)
+    body_x1 = max(b[0][2] for b in body)
+    markers = [
+        (bbox, value) for bbox, value in candidates
+        if bbox[2] <= body_x0 + 1.0 or bbox[0] >= body_x1 - 1.0
+    ]
+    return body, markers
 
-                remainder = txt_norm[prefix_len:].lstrip()
-                if remainder:
-                    txt_norm = remainder
-                else:
-                    if detected_number is not None:
-                        # Pure number line (likely the printed line-number in margin)
-                        y_center = (bbox[1] + bbox[3]) / 2.0
-                        markers.append((y_center, detected_number))
-                        continue
-                    # Otherwise leave txt_norm as-is to avoid losing numeric-only content
 
-            lines.append(LineInfo(idx=line_idx, bbox=bbox, text=txt_norm, pdf_number=detected_number))
-            line_idx += 1
+def _build_rows(body: List[Tuple[Tuple[float, float, float, float], str]],
+                page_width: float) -> List[LineInfo]:
+    """
+    Merge the raw text lines into visual rows.
 
-    if markers:
-        # Reassign detected margin line numbers to the closest text lines.
-        markers.sort(key=lambda item: item[0])
-        remaining_markers = list(markers)
-        for ln in lines:
-            if ln.pdf_number is not None:
+    PyMuPDF frequently splits one printed row into several 'lines' (inline maths,
+    footnote runs, ragged spans).  Fragments in the same column whose vertical
+    extents overlap belong to the same printed row, so they are stitched back
+    together in left-to-right order.
+    """
+    tagged = [(_column_of(bbox, page_width), bbox, text) for bbox, text in body]
+    # Order: full-width rows first, then left column, then right column.
+    tagged.sort(key=lambda item: (0 if item[0] == 2 else item[0] + 1, item[1][1], item[1][0]))
+
+    rows: List[Tuple[int, List[float], List[Tuple[float, str]]]] = []
+    for col, bbox, text in tagged:
+        if rows and rows[-1][0] == col:
+            prev = rows[-1][1]
+            overlap = min(prev[3], bbox[3]) - max(prev[1], bbox[1])
+            min_height = max(min(prev[3] - prev[1], bbox[3] - bbox[1]), 1e-6)
+            if overlap > 0.5 * min_height:
+                prev[0] = min(prev[0], bbox[0])
+                prev[1] = min(prev[1], bbox[1])
+                prev[2] = max(prev[2], bbox[2])
+                prev[3] = max(prev[3], bbox[3])
+                rows[-1][2].append((bbox[0], text))
                 continue
+        rows.append((col, [bbox[0], bbox[1], bbox[2], bbox[3]], [(bbox[0], text)]))
 
-            if not remaining_markers:
-                break
-
-            y_center = (ln.bbox[1] + ln.bbox[3]) / 2.0
-            line_height = max(ln.bbox[3] - ln.bbox[1], 1.0)
-
-            best_idx = None
-            best_delta = None
-            for idx, (marker_y, marker_value) in enumerate(remaining_markers):
-                delta = abs(marker_y - y_center)
-                if best_delta is None or delta < best_delta:
-                    best_idx = idx
-                    best_delta = delta
-
-            if best_idx is not None and best_delta is not None and best_delta <= line_height:
-                _, marker_value = remaining_markers.pop(best_idx)
-                ln.pdf_number = marker_value
-
+    lines: List[LineInfo] = []
+    for idx, (col, bbox, fragments) in enumerate(rows, start=1):
+        text = " ".join(frag for _, frag in sorted(fragments, key=lambda f: f[0]))
+        lines.append(LineInfo(
+            idx=idx,
+            bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
+            text=" ".join(text.split()),
+            column=col,
+        ))
     return lines
+
+
+# How far past the outermost margin marker a column's numbering may be extended.
+EXTRAPOLATION_LIMIT = 12
+
+
+def _assign_pdf_numbers(lines: List[LineInfo],
+                        markers: List[Tuple[Tuple[float, float, float, float], int]],
+                        page_width: float) -> None:
+    """
+    Propagate printed margin line numbers onto every row.
+
+    Journals such as A&A print a number every fifth or tenth line.  Each marker is
+    anchored to the row beside it, then the rows in between are numbered by
+    interpolating between neighbouring anchors (which keeps the numbering monotonic
+    and exact at the anchors even when display maths makes the row count drift).
+    Rows outside the anchored range are offset from the nearest anchor.
+    """
+    if not lines or not markers:
+        return
+
+    # Anchor each marker to the row it sits beside.  The marker has to be just
+    # outside that row horizontally, otherwise a right-margin number would happily
+    # attach itself to a row in the left column at the same height.
+    gap_limit = max(0.08 * page_width, 24.0)
+    anchors: Dict[int, int] = {}
+    for mbox, value in markers:
+        m_center = (mbox[1] + mbox[3]) / 2.0
+        m_height = max(mbox[3] - mbox[1], 1.0)
+        best_idx: Optional[int] = None
+        best_delta: Optional[float] = None
+        for i, ln in enumerate(lines):
+            x0, y0, x1, y1 = ln.bbox
+            beside_row = (-2.0 <= x0 - mbox[2] <= gap_limit) or (-2.0 <= mbox[0] - x1 <= gap_limit)
+            if not beside_row:
+                continue
+            delta = abs((y0 + y1) / 2.0 - m_center)
+            if delta > max(y1 - y0, m_height) * 1.5:
+                continue
+            if best_delta is None or delta < best_delta:
+                best_idx, best_delta = i, delta
+        if best_idx is not None and best_idx not in anchors:
+            anchors[best_idx] = value
+
+    if not anchors:
+        return
+
+    by_column: Dict[int, List[int]] = {}
+    for i, ln in enumerate(lines):
+        by_column.setdefault(ln.column, []).append(i)
+
+    for col, indices in by_column.items():
+        anchored = [(pos, anchors[i]) for pos, i in enumerate(indices) if i in anchors]
+        if not anchored:
+            continue
+        anchored.sort()
+        for pos, i in enumerate(indices):
+            before = [a for a in anchored if a[0] <= pos]
+            after = [a for a in anchored if a[0] >= pos]
+            if before and after and before[-1][0] != after[0][0]:
+                p0, v0 = before[-1]
+                p1, v1 = after[0]
+                value = v0 + int(round((pos - p0) * (v1 - v0) / float(p1 - p0)))
+            else:
+                # Outside the anchored span: step off the nearest anchor, but only
+                # for a short way, so headers, footers and captions well away from
+                # the numbered body do not acquire invented line numbers.
+                p0, v0 = min(anchored, key=lambda a: abs(a[0] - pos))
+                if abs(pos - p0) > EXTRAPOLATION_LIMIT:
+                    continue
+                value = v0 + (pos - p0)
+            if value >= 1:
+                lines[i].pdf_number = value
+
+
+def build_page_index(page: fitz.Page) -> PageIndex:
+    """Build the row/marker/word index used to place annotations on a page."""
+    body, markers = _collect_raw_lines(page)
+    width = float(page.rect.width)
+    lines = _build_rows(body, width)
+    _assign_pdf_numbers(lines, markers, width)
+    try:
+        words = list(_page_get_text(page, "words") or [])
+    except (ValueError, AttributeError):
+        words = []  # older PyMuPDF: fall back to clip-based text extraction
+    marker_rects = [bbox for bbox, _ in markers]
+    return PageIndex(
+        lines=lines,
+        marker_rects=marker_rects,
+        words=words,
+        width=width,
+        has_printed_numbers=any(ln.pdf_number is not None for ln in lines),
+    )
 
 
 def _rect_from_quads(quads: List[fitz.Quad]) -> fitz.Rect:
@@ -157,7 +276,34 @@ def _rect_from_quads(quads: List[fitz.Quad]) -> fitz.Rect:
     return rect if rect is not None else fitz.Rect(0, 0, 0, 0)
 
 
-def _best_line_for_rect(lines: List[LineInfo], rect: fitz.Rect) -> Optional[LineInfo]:
+def _overlap_1d(a0: float, a1: float, b0: float, b1: float) -> float:
+    """Length of the overlap between two 1-D intervals."""
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def _rect_column(rect: fitz.Rect, page_width: float) -> int:
+    """Column that an annotation rectangle belongs to."""
+    return _column_of((rect.x0, rect.y0, rect.x1, rect.y1), page_width)
+
+
+def _candidate_lines(lines: List[LineInfo], rect: fitz.Rect, page_width: float) -> List[LineInfo]:
+    """
+    Restrict the search to rows that could plausibly hold the annotation.
+
+    Without this, a tall highlight in one column also matches rows at the same
+    height in the neighbouring column, which is how quoted text and context used to
+    come from the wrong half of the page.
+    """
+    horizontal = [ln for ln in lines if _overlap_1d(rect.x0, rect.x1, ln.bbox[0], ln.bbox[2]) > 0]
+    if horizontal:
+        return horizontal
+    col = _rect_column(rect, page_width)
+    same_column = [ln for ln in lines if ln.column == col]
+    return same_column or lines
+
+
+def _best_line_for_rect(lines: List[LineInfo], rect: fitz.Rect,
+                        page_width: float = 0.0) -> Optional[LineInfo]:
     """
     Find the line that best matches a rectangle:
     - Prefer maximum vertical overlap (IoU-ish on Y),
@@ -166,25 +312,17 @@ def _best_line_for_rect(lines: List[LineInfo], rect: fitz.Rect) -> Optional[Line
     best = None
     best_score = -1.0
 
-    def overlap_1d(a0, a1, b0, b1):
-        return max(0.0, min(a1, b1) - max(a0, b0))
-
-    for ln in lines:
+    for ln in _candidate_lines(lines, rect, page_width):
         x0, y0, x1, y1 = ln.bbox
-        ly0, ly1 = y0, y1
 
         # Score vertical overlap first so we align to the right text row.
-        vy = overlap_1d(rect.y0, rect.y1, ly0, ly1)
-        vh = rect.y1 - rect.y0
-        lh = ly1 - ly0
-        denom = max(vh, lh, 1e-6)
+        vy = _overlap_1d(rect.y0, rect.y1, y0, y1)
+        denom = max(rect.y1 - rect.y0, y1 - y0, 1e-6)
         vy_iou = vy / denom  # normalized vertical overlap
 
         # Horizontal overlap helps separate adjacent columns.
-        hx = overlap_1d(rect.x0, rect.x1, x0, x1)
-        wx = rect.x1 - rect.x0
-        lx = x1 - x0
-        denomx = max(wx, lx, 1e-6)
+        hx = _overlap_1d(rect.x0, rect.x1, x0, x1)
+        denomx = max(rect.x1 - rect.x0, x1 - x0, 1e-6)
         hx_iou = hx / denomx
 
         # score: prioritize vertical overlap, then horizontal
@@ -197,18 +335,33 @@ def _best_line_for_rect(lines: List[LineInfo], rect: fitz.Rect) -> Optional[Line
     return best
 
 
-def _line_range_for_rect(lines: List[LineInfo], rect: fitz.Rect) -> Tuple[Optional[LineInfo], Optional[LineInfo]]:
+def _line_range_for_rect(lines: List[LineInfo], rect: fitz.Rect,
+                         page_width: float = 0.0) -> Tuple[Optional[LineInfo], Optional[LineInfo]]:
     """
-    Return the first and last lines (in reading order) that vertically overlap with rect.
-    Falls back to _best_line_for_rect when no overlap is found.
+    Return the first and last rows (top to bottom) that the rect covers, staying
+    within the column the annotation actually lives in.
     """
-    overlapping = [
-        ln for ln in lines
-        if max(0.0, min(rect.y1, ln.bbox[3]) - max(rect.y0, ln.bbox[1])) > 0
-    ]
+    candidates = _candidate_lines(lines, rect, page_width)
+    rect_height = rect.y1 - rect.y0
+
+    def covers(ln: LineInfo) -> bool:
+        """Ignore the sliver of the neighbouring row that a highlight box usually
+        clips: without a threshold every single-line highlight is reported as
+        spanning two lines."""
+        overlap = _overlap_1d(rect.y0, rect.y1, ln.bbox[1], ln.bbox[3])
+        height = max(min(ln.bbox[3] - ln.bbox[1], rect_height), 1e-6)
+        return overlap >= 0.35 * height
+
+    overlapping = [ln for ln in candidates if covers(ln)]
     if not overlapping:
-        best = _best_line_for_rect(lines, rect)
+        overlapping = [
+            ln for ln in candidates
+            if _overlap_1d(rect.y0, rect.y1, ln.bbox[1], ln.bbox[3]) > 0
+        ]
+    if not overlapping:
+        best = _best_line_for_rect(lines, rect, page_width)
         return best, best
+    overlapping.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
     return overlapping[0], overlapping[-1]
 
 
@@ -238,6 +391,17 @@ def _annotation_type(annot: fitz.Annot) -> str:
     return mapping.get(sub, sub.title() or "Unknown")
 
 
+# Boilerplate labels that viewers write into /Subj when the reviewer left no note.
+# Treating them as comment text turns a plain deletion into 'Replace "x" with
+# "Cross-Out"'.
+GENERIC_SUBJECTS = {
+    "cross-out", "crossout", "highlight", "underline", "squiggly",
+    "sticky note", "note", "comment", "comment on text", "text box",
+    "inserted text", "replace text", "replacement text", "callout",
+    "typewriter", "pencil", "drawing", "attachment", "stamp",
+}
+
+
 def _extract_popup_text(annot: fitz.Annot) -> Optional[str]:
     """
     Get the comment / popup content for the annotation if present.
@@ -245,7 +409,10 @@ def _extract_popup_text(annot: fitz.Annot) -> Optional[str]:
     """
     # Favor content, but fall back to subject for old-style PDFs.
     info = annot.info or {}
-    raw = info.get("content") or info.get("subject")
+    raw = info.get("content")
+    if not raw:
+        subject = " ".join(str(info.get("subject") or "").split())
+        raw = "" if subject.lower() in GENERIC_SUBJECTS else subject
     if not raw:
         return None
     txt = " ".join(str(raw).split())
@@ -348,29 +515,104 @@ def _normalize_snippet(text: str) -> str:
     return cleaned
 
 
-def _extract_quoted_text_for_quads(page: fitz.Page, quads: List[fitz.Quad]) -> str:
+def _word_in_rect(word: Tuple[Any, ...], rect: fitz.Rect, fraction: float = 0.5) -> bool:
+    """True when at least `fraction` of the word's box lies inside rect."""
+    wr = fitz.Rect(word[0], word[1], word[2], word[3])
+    area = abs(wr.get_area())
+    if area <= 0:
+        return False
+    inter = wr & rect
+    if inter.is_empty:
+        return False
+    return abs(inter.get_area()) >= fraction * area
+
+
+def _clean_word_run(words: List[str]) -> str:
+    """Join extracted words back into a sentence, healing hyphenated line breaks."""
+    text = " ".join(words)
+    text = text.replace("­", "")  # soft hyphen
+    # A hyphen followed by whitespace is a line-break hyphen; stitch the word.
+    text = re.sub(r"(\w)-\s+(\w)", r"\1\2", text)
+    text = " ".join(text.split())
+    return _strip_margin_numbers(text)
+
+
+def _chars_in_quads(page: fitz.Page, quads: List[fitz.Quad]) -> str:
+    """Text of the individual glyphs whose centres fall inside the given quads."""
+    try:
+        raw = _page_get_text(page, "rawdict")
+    except (ValueError, AttributeError):
+        return ""
+
+    picked: List[Tuple[int, int, int, int, str]] = []
+    for b_i, block in enumerate(raw.get("blocks", [])):
+        if block.get("type") != 0:
+            continue
+        for l_i, line in enumerate(block.get("lines", [])):
+            for s_i, span in enumerate(line.get("spans", [])):
+                for c_i, ch in enumerate(span.get("chars", [])):
+                    bbox = ch.get("bbox")
+                    if not bbox:
+                        continue
+                    cx = (bbox[0] + bbox[2]) / 2.0
+                    cy = (bbox[1] + bbox[3]) / 2.0
+                    if any(fitz.Point(cx, cy) in q.rect for q in quads):
+                        picked.append((b_i, l_i, s_i, c_i, ch.get("c", "")))
+    picked.sort()
+    return " ".join("".join(c for *_, c in picked).split())
+
+
+def _extract_quoted_text_for_quads(page: fitz.Page, quads: List[fitz.Quad],
+                                   index: Optional[PageIndex] = None) -> str:
     """
-    For highlight/underline/etc., extract the text under each quad and join.
+    For highlight/underline/etc., extract the text under each quad.
+
+    Word boxes are used rather than a raw clip of the region: clipping returns the
+    spans in storage order, which interleaves inline maths with the surrounding
+    prose and produces scrambled quotes.  Selecting whole words and re-sorting them
+    into reading order keeps the quote readable, and margin line numbers swept up by
+    the highlight are dropped.
     """
+    if index is not None and index.words:
+        marker_rects = [fitz.Rect(*mr) for mr in index.marker_rects]
+        # Half a word inside the highlight means the word was highlighted.
+        selected: Dict[Tuple[int, int, int], Tuple[Any, ...]] = {}
+        for q in quads:
+            r = q.rect
+            for w in index.words:
+                if any(_word_in_rect(w, mr, fraction=0.5) for mr in marker_rects):
+                    continue  # printed margin line number, not part of the quote
+                if _word_in_rect(w, r):
+                    selected[(w[5], w[6], w[7])] = w
+        if selected:
+            cleaned = _clean_word_run([selected[k][4] for k in sorted(selected)])
+            if cleaned:
+                return cleaned
+
+        # No whole word qualified, so the mark covers part of one token - a single
+        # letter of a word, or a fragment of run-together maths.  Fall back to the
+        # characters actually under the mark rather than dropping the quote.
+        partial = _chars_in_quads(page, quads)
+        if partial:
+            return partial
+
+    # Fallback: clip the region and normalize whatever comes back.
     raw_snippets = []
     for q in quads:
-        r = q.rect
-        t = _page_get_text(page, "text", clip=r)  # raw text within the clip
+        t = _page_get_text(page, "text", clip=q.rect)  # raw text within the clip
         if not t:
             continue
         t = t.strip()
-        if not t:
-            continue
-        raw_snippets.append(t)
+        if t:
+            raw_snippets.append(t)
     # Deduplicate while keeping order
     seen = set()
-    ordered: List[str] = []
+    ordered_snippets: List[str] = []
     for snippet in raw_snippets:
         if snippet not in seen:
-            ordered.append(snippet)
+            ordered_snippets.append(snippet)
             seen.add(snippet)
-    combined = "\n".join(ordered)
-    return _normalize_snippet(combined)
+    return _normalize_snippet("\n".join(ordered_snippets))
 
 
 def _quads_from_annot(annot: fitz.Annot) -> List[fitz.Quad]:
@@ -446,53 +688,85 @@ def _merge_strikeout_replacements(records: List[AnnotRecord]) -> List[AnnotRecor
     return merged
 
 
-def extract_annotations(doc: fitz.Document) -> List[AnnotRecord]:
+# Annotation subtypes that carry no reviewer comment: embedded media, form fields,
+# hyperlinks and popup shells.  Papers with embedded animations or figure hyperlinks
+# otherwise produce a long tail of empty rows.
+NON_COMMENT_SUBTYPES = {
+    "SCREEN", "WIDGET", "LINK", "POPUP", "MOVIE", "SOUND",
+    "PRINTERMARK", "TRAPNET", "WATERMARK", "3D", "RICHMEDIA",
+}
+
+MARKUP_TYPES = {"Highlight", "Underline", "Strikeout", "Squiggly"}
+
+
+def _raw_subtype(annot: fitz.Annot) -> str:
+    """Uppercased raw annotation subtype token."""
+    sub = annot.type[1] if isinstance(annot.type, tuple) else str(annot.type)
+    return (sub or "").upper()
+
+
+def extract_annotations(doc: fitz.Document, include_all: bool = False) -> List[AnnotRecord]:
     """Walk every page in the document and collect normalized annotation metadata."""
     records: List[AnnotRecord] = []
 
     for pno in range(doc.page_count):
         page = doc.load_page(pno)
-        lines = _flatten_lines(page)
+        index = build_page_index(page)
+        lines = index.lines
 
         # Walk every annotation on the page and capture its metadata.
         annot = page.first_annot
         while annot:
-            a_type = _annotation_type(annot)
-            author = _extract_author(annot)
-            comment = _extract_popup_text(annot)
+            current = annot
+            annot = annot.next
+
+            if not include_all and _raw_subtype(current) in NON_COMMENT_SUBTYPES:
+                continue
+
+            a_type = _annotation_type(current)
+            author = _extract_author(current)
+            comment = _extract_popup_text(current)
 
             quoted_text = None
-            rect = annot.rect
+            rect = current.rect
 
             # For highlight-style annots, use quads to both locate and extract the quoted text
-            if a_type in {"Highlight", "Underline", "Strikeout", "Squiggly"}:
-                quads = _quads_from_annot(annot)
+            if a_type in MARKUP_TYPES:
+                quads = _quads_from_annot(current)
                 if quads:
                     rect = _rect_from_quads(quads)
-                    quoted_text = _extract_quoted_text_for_quads(page, quads)
+                    quoted_text = _extract_quoted_text_for_quads(page, quads, index) or None
                 else:
                     # fallback to rect clip
                     qt = _page_get_text(page, "text", clip=rect)
-                    if qt:
-                        qt_norm = _normalize_snippet(qt)
-                        quoted_text = qt_norm if qt_norm else None
-                    else:
-                        quoted_text = None
+                    quoted_text = _normalize_snippet(qt) or None if qt else None
+
+            if not include_all and not comment and not quoted_text and a_type not in MARKUP_TYPES:
+                continue  # nothing a referee wrote, and nothing highlighted
 
             # Find the range of lines covered by the annotation rectangle
             if lines:
-                first_line, last_line = _line_range_for_rect(lines, rect)
+                first_line, last_line = _line_range_for_rect(lines, rect, index.width)
             else:
                 first_line = last_line = None
 
-            if first_line:
-                line_num = first_line.pdf_number if first_line.pdf_number is not None else first_line.idx
-            else:
-                line_num = None
-            if last_line and last_line is not first_line:
-                line_num_end = last_line.pdf_number if last_line.pdf_number is not None else last_line.idx
-            else:
+            # Never mix printed line numbers with our own row ordinals: on a page
+            # that prints them, an unnumbered row reports no line at all.
+            def line_number_of(ln: Optional[LineInfo]) -> Optional[int]:
+                if ln is None:
+                    return None
+                if ln.pdf_number is not None:
+                    return ln.pdf_number
+                return None if index.has_printed_numbers else ln.idx
+
+            line_num = line_number_of(first_line)
+            line_num_end = line_number_of(last_line) if last_line is not first_line else line_num
+            if line_num is None:
+                line_num = line_num_end
+            elif line_num_end is None:
                 line_num_end = line_num
+            if line_num is not None and line_num_end is not None and line_num_end < line_num:
+                line_num, line_num_end = line_num_end, line_num
             context_text = first_line.text if first_line else None
 
             rec = AnnotRecord(
@@ -507,8 +781,6 @@ def extract_annotations(doc: fitz.Document) -> List[AnnotRecord]:
                 bbox=(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)),
             )
             records.append(rec)
-
-            annot = annot.next
 
     return _merge_strikeout_replacements(records)
 
@@ -773,6 +1045,12 @@ def main():
         help="Add manual comments from text files; repeat to include multiple files."
         " Each block separated by blank lines becomes a manual annotation.",
     )
+    ap.add_argument(
+        "--all-annots",
+        action="store_true",
+        help="Keep every annotation, including embedded media, form fields, links"
+        " and other objects that carry no reviewer comment (skipped by default).",
+    )
     format_group = ap.add_mutually_exclusive_group()
     format_group.add_argument("--json", action="store_true", help="Write JSON instead of CSV")
     format_group.add_argument(
@@ -783,7 +1061,7 @@ def main():
     args = ap.parse_args()
 
     doc = fitz.open(args.pdf)
-    pdf_records = extract_annotations(doc)
+    pdf_records = extract_annotations(doc, include_all=args.all_annots)
 
     manual_records: List[AnnotRecord] = []
     if args.manual_text:
